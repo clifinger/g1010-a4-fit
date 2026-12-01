@@ -2,18 +2,34 @@
 
 Sur cette Canon PIXMA G1010, le bas de page est inutilisable jusqu'à **~15,5–16 mm** (mesuré à la feuille de calibration), alors que la spec Canon annonce 5 mm et que le PPD Gutenprint déclare la page entièrement imprimable — d'où des bas de page mangés.
 
-La solution retenue est un **pré-cadrage des fichiers** : on place le contenu dans une boîte sûre asymétrique (haut 10 mm, droite 8 mm, bas 20 mm, gauche 8 mm) avant d'envoyer à l'imprimante. La file d'impression reste en configuration d'origine.
+Le correctif est un **filtre CUPS** : tout job A4 (PDF, PostScript, JPEG, PNG, TIFF) est réduit dans une boîte sûre asymétrique — haut 10 mm, droite 8 mm, bas 20 mm, gauche 8 mm — avant rasterisation. Le PPD de la file n'est pas modifié ; le filtre est branché dans la base MIME, comme le filtre `universal` de cups-filters.
 
-## Utilisation
+## Installer
 
 ```bash
-python3 tools/a4_fit.py --out a4_safe photo.jpg rapport.pdf
-lp -d G1010 -o media=A4 a4_safe/*.pdf
+sudo ./install.sh     # filtre + 5 règles MIME, puis redémarrage de cups
+sudo ./uninstall.sh   # retour à la configuration d'origine
 ```
 
-Le script écrit les PDF cadrés dans `a4_safe/`, laisse les originaux intacts, déduplique les fichiers identiques, et affiche pour chaque sortie les marges réellement mesurées (`bottom_mm`, `top_mm`, …). Si `bottom_mm` descend sous 16 mm, la page sera rognée : le problème est dans le fichier, pas dans l'imprimante.
+Vérification après installation :
 
-Rien n'est automatique : un fichier envoyé directement à l'imprimante depuis une application garde son cadrage d'origine, donc son bas peut encore être mordu.
+```bash
+sudo journalctl -t g1010-fit -n 5     # "kind=… scale=…" ou "fallback"
+lp -d G1010 photo.jpg                 # doit sortir cadrée, bas intact
+```
+
+## Garanties du filtre
+
+| Cas | Comportement |
+|---|---|
+| contenu qui dépasse la boîte | réduit (échelle < 1) et centré sur la boîte |
+| contenu déjà dans la boîte | traverse **inchangé**, raster identique octet pour octet |
+| page déjà rendue en raster par un autre filtre | recopiée telle quelle (pas de double conversion) |
+| erreur interne (gs, Pillow, mesure) | repli : même page, sans cadrage — jamais de job perdu |
+| format non géré (texte brut) | laissé au filtre standard, sortie normale |
+| format autre qu'A4 | pas de cadrage |
+
+Mesures relevées : PDF 2 pages → 402 Ko de données en 9 s (chaîne d'origine : 346 Ko) ; JPG A4 → 2,9 Mo en 6 s ; impression réelle confirmée avec `scale=0.913` et pages correctement cadrées.
 
 ## Refaire la mesure (autre imprimante, autre papier)
 
@@ -22,16 +38,33 @@ python3 tools/margin_calibration.py --out calibration.pdf
 lp -d G1010 calibration.pdf
 ```
 
-La feuille porte des lignes étiquetées à 5, 10, 15, 20, 25 et 30 mm des quatre bords, des graduations en mm et des croix pour juger l'alignement. La première ligne coupée donne la marge réelle.
+La feuille porte des lignes étiquetées à 5, 10, 15, 20, 25 et 30 mm des quatre bords. La première ligne coupée donne la marge réelle (sur cette machine : entre 15 et 16 mm).
+
+## Outil complémentaire
+
+`tools/a4_fit.py` fait le même cadrage hors impression, avec les marges mesurées dans son rapport — utile pour préparer un PDF à envoyer ailleurs :
+
+```bash
+python3 tools/a4_fit.py --out a4_safe photo.jpg rapport.pdf
+```
+
+## Piège connu : Wine capture l'imprimante
+
+Un jeu lancé sous Wine réquisitionne le périphérique USB de l'imprimante (`wineusb`), et CUPS bloque alors sans écrire un octet. Remède appliqué sur cette machine, pour chaque préfixe :
+
+```bash
+WINEPREFIX=<préfixe> wine reg add 'HKLM\System\CurrentControlSet\Services\wineusb' /v Start /t REG_DWORD /d 4 /f
+```
+
+`Start=4` désactive le pilote USB de Wine ; les manettes passent par `winebus`, pas par `wineusb`, donc les jeux ne perdent rien. Remettre `3` pour revenir en arrière.
 
 ## Contenu
 
 | Fichier | Rôle |
 |---|---|
-| `tools/a4_fit.py` | cadrage des PDF et images, marges asymétriques, mesure des marges produites |
+| `filter/g1010-fit` | filtre CUPS : cadrage, repli, journalisation syslog |
+| `install.sh` / `uninstall.sh` | pose et retrait du filtre et des règles MIME |
+| `tools/a4_fit.py` | même cadrage en pré-traitement, avec mesure des marges |
 | `tools/margin_calibration.py` | feuille de calibration des bords |
-| `docs/mesures.md` | relevés, essais, pièges, approches abandonnées |
-
-## Ce qui a été abandonné
-
-Une correction au niveau de la file CUPS (filtres maison déclenchés par le PPD) a été construite puis retirée : raster 600 dpi trop volumineux, jobs cassés quand le filtre échouait, et aucun rapport avec la vraie panne rencontrée ce jour-là (le périphérique USB de l'imprimante était tenu par un processus Wine resté après une partie). Détail et impasses dans `docs/mesures.md`.
+| `docs/mesures.md` | relevés, impasses, pièges |
+| `docs/plan-filtre-file.md` | plan suivi : phases et critères de vérification |

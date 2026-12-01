@@ -1,0 +1,313 @@
+#!/usr/bin/python3
+"""CUPS filter: fit A4 jobs into the printer's real printable box, fail-open."""
+
+import io
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+A4 = (595.276, 841.89)
+SAFE_TOP_MM, SAFE_SIDE_MM, SAFE_BOTTOM_MM = 10.0, 8.0, 20.0
+TIMEOUT = 120
+PDFTORASTER = "/usr/lib/cups/filter/pdftoraster"
+UNIVERSAL = "/usr/lib/cups/filter/universal"
+
+
+def mm(value):
+    return value * 72.0 / 25.4
+
+
+def log(message):
+    try:
+        subprocess.run(["logger", "-t", "g1010-fit", message], timeout=10)
+    except Exception:
+        pass
+
+
+def safe_box():
+    width, height = A4
+    left, bottom = mm(SAFE_SIDE_MM), mm(SAFE_BOTTOM_MM)
+    right, top = width - mm(SAFE_SIDE_MM), height - mm(SAFE_TOP_MM)
+    return left, bottom, right, top
+
+
+def content_kind(data):
+    if data[:3] == b"RaS" or data[:4] == b"3SaR":
+        return "raster"
+    if data[:5] == b"%PDF-":
+        return "pdf"
+    if data[:2] == b"%!":
+        return "ps"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tiff"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "unknown"
+    if "\x00" in text:
+        return "unknown"
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
+    return "text" if printable >= len(text) * 0.95 else "unknown"
+
+
+def requested_a4(options):
+    for token in options.split():
+        lowered = token.lower()
+        if lowered.endswith("=") is False and "=" in lowered:
+            key, value = lowered.split("=", 1)
+            if key in ("media", "pagesize", "mediasize"):
+                value = value.strip('"')
+                if "a4" not in value and "iso_a4" not in value:
+                    return False
+    return True
+
+
+def image_to_pdf(data, tmp_dir):
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(data)).convert("RGB")
+    width = round(A4[0] / 72 * 300)
+    height = round(A4[1] / 72 * 300)
+    ratio = min(width / image.width, height / image.height)
+    resized = image.resize(
+        (max(1, round(image.width * ratio)), max(1, round(image.height * ratio))),
+        Image.LANCZOS,
+    )
+    canvas = Image.new("RGB", (width, height), "white")
+    canvas.paste(resized, ((width - resized.width) // 2, (height - resized.height) // 2))
+    out = Path(tmp_dir, "image.pdf")
+    canvas.save(out, "PDF", resolution=300.0, quality=95)
+    return out.read_bytes()
+
+
+def pagedata_to_pdf(data, tmp_dir, name):
+    source = Path(tmp_dir, name)
+    source.write_bytes(data)
+    target = Path(tmp_dir, "pagedata.pdf")
+    subprocess.run(
+        ["gs", "-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", "-dSAFER",
+         "-dCompatibilityLevel=1.5", "-dAutoRotatePages=/None", "-dFIXEDMEDIA",
+         f"-dDEVICEWIDTHPOINTS={A4[0]:.2f}", f"-dDEVICEHEIGHTPOINTS={A4[1]:.2f}",
+         "-dPDFFitPage", f"-sOutputFile={target}", str(source)],
+        check=True, capture_output=True, timeout=TIMEOUT,
+    )
+    return target.read_bytes()
+
+
+def page_boxes(pdf_bytes, tmp_dir):
+    from PIL import Image
+
+    source = Path(tmp_dir, "measure.pdf")
+    source.write_bytes(pdf_bytes)
+    prefix = str(Path(tmp_dir, "m"))
+    subprocess.run(
+        ["pdftoppm", "-r", "72", "-gray", "-png", str(source), prefix],
+        check=True, capture_output=True, timeout=TIMEOUT,
+    )
+    pages = sorted(Path(tmp_dir).glob("m-*.png"), key=lambda p: int(re.sub(r"\D", "", p.stem) or 0))
+    boxes, sizes = [], []
+    for page in pages:
+        image = Image.open(page).convert("L")
+        width, height = image.size
+        sizes.append((float(width), float(height)))
+        box = image.point(lambda value: 255 if value < 240 else 0).getbbox()
+        if not box:
+            continue
+        left, top, right, bottom = box
+        boxes.append((float(left), float(height - bottom), float(right), float(height - top)))
+    return boxes, sizes
+
+
+def plan(boxes):
+    if not boxes:
+        return 1.0, 0.0, 0.0
+    left, bottom, right, top = safe_box()
+    box_w, box_h = right - left, top - bottom
+    x0 = min(b[0] for b in boxes)
+    y0 = min(b[1] for b in boxes)
+    x1 = max(b[2] for b in boxes)
+    y1 = max(b[3] for b in boxes)
+    width, height = x1 - x0, y1 - y0
+    if width <= 1.0 or height <= 1.0:
+        return 1.0, 0.0, 0.0
+    inside = x0 >= left - 0.5 and x1 <= right + 0.5 and y0 >= bottom - 0.5 and y1 <= top + 0.5
+    if inside:
+        return 1.0, 0.0, 0.0
+    scale = min(1.0, box_w / width, box_h / height)
+    off_x = left + (box_w - scale * width) / 2.0 - scale * x0
+    off_y = bottom + (box_h - scale * height) / 2.0 - scale * y0
+    return scale, off_x, off_y
+
+
+def apply_fit(pdf_bytes, tmp_dir, scale, off_x, off_y):
+    source = Path(tmp_dir, "fit_in.pdf")
+    source.write_bytes(pdf_bytes)
+    reduced = Path(tmp_dir, "fit_reduced.pdf")
+    subprocess.run(
+        ["gs", "-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", "-dSAFER",
+         "-dCompatibilityLevel=1.5", "-dFIXEDMEDIA",
+         f"-dDEVICEWIDTHPOINTS={A4[0] * scale:.2f}", f"-dDEVICEHEIGHTPOINTS={A4[1] * scale:.2f}",
+         "-dPDFFitPage", "-dAutoRotatePages=/None",
+         f"-sOutputFile={reduced}", str(source)],
+        check=True, capture_output=True, timeout=TIMEOUT,
+    )
+    target = Path(tmp_dir, "fit_out.pdf")
+    subprocess.run(
+        ["gs", "-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", "-dSAFER",
+         "-dCompatibilityLevel=1.5", "-dFIXEDMEDIA", "-dPDFSETTINGS=/prepress",
+         f"-dDEVICEWIDTHPOINTS={A4[0]:.2f}", f"-dDEVICEHEIGHTPOINTS={A4[1]:.2f}",
+         f"-sOutputFile={target}",
+         "-c", f"<</PageOffset [{off_x:.2f} {off_y:.2f}]>> setpagedevice",
+         "-f", str(reduced)],
+        check=True, capture_output=True, timeout=TIMEOUT,
+    )
+    return target.read_bytes()
+
+
+def low_res_ppd(tmp_dir):
+    ppd_path = os.environ.get("PPD")
+    if not ppd_path:
+        return None
+    try:
+        lines = Path(ppd_path).read_text(errors="ignore").splitlines(keepends=True)
+    except OSError:
+        return None
+    target = Path(tmp_dir, "child.ppd")
+    changed = False
+    for index, line in enumerate(lines):
+        if line.startswith("*DefaultResolution:"):
+            lines[index] = "*DefaultResolution: 300dpi\n"
+            changed = True
+    if not changed:
+        return None
+    target.write_text("".join(lines))
+    return target
+
+
+def rasterize(pdf_bytes, argv, tmp_dir):
+    source = Path(tmp_dir, "raster_in.pdf")
+    source.write_bytes(pdf_bytes)
+    env = dict(os.environ)
+    env["CONTENT_TYPE"] = "application/pdf"
+    env["FINAL_CONTENT_TYPE"] = "application/vnd.cups-raster"
+    child_ppd = low_res_ppd(tmp_dir)
+    if child_ppd is not None:
+        env["PPD"] = str(child_ppd)
+    with source.open("rb") as handle:
+        proc = subprocess.run(
+            [PDFTORASTER, *argv[1:6]], stdin=handle, stdout=subprocess.PIPE,
+            env=env, timeout=TIMEOUT * 3,
+        )
+    if proc.returncode != 0 or not proc.stdout.startswith((b"RaS", b"3SaR")):
+        raise RuntimeError(f"pdftoraster rc={proc.returncode} out={len(proc.stdout)}")
+    return proc.stdout
+
+
+def rasterize_input(data, kind, argv, tmp_dir):
+    source = Path(tmp_dir, "plain")
+    source.write_bytes(data)
+    env = dict(os.environ)
+    env["FINAL_CONTENT_TYPE"] = "application/vnd.cups-raster"
+    env["CONTENT_TYPE"] = {
+        "pdf": "application/pdf", "ps": "application/postscript", "jpeg": "image/jpeg",
+        "png": "image/png", "tiff": "image/tiff", "text": "text/plain",
+    }.get(kind, "application/octet-stream")
+    with source.open("rb") as handle:
+        proc = subprocess.run(
+            [UNIVERSAL, *argv[1:6]], stdin=handle, stdout=subprocess.PIPE,
+            env=env, timeout=TIMEOUT * 3,
+        )
+    if proc.returncode != 0 or not proc.stdout.startswith((b"RaS", b"3SaR")):
+        raise RuntimeError(f"universal rc={proc.returncode} out={len(proc.stdout)}")
+    return proc.stdout
+
+
+def plain_raster(data, kind, argv, tmp_dir):
+    if kind in ("jpeg", "png", "tiff"):
+        return rasterize(image_to_pdf(data, tmp_dir), argv, tmp_dir)
+    if kind in ("pdf", "ps"):
+        return rasterize(pagedata_to_pdf(data, tmp_dir, "plain" + (".ps" if kind == "ps" else ".pdf")), argv, tmp_dir)
+    return rasterize_input(data, kind, argv, tmp_dir)
+
+
+def main(argv):
+    options = argv[5] if len(argv) > 5 else ""
+    source = argv[6] if len(argv) > 6 and argv[6] else None
+
+    data = b""
+    if source:
+        try:
+            data = Path(source).read_bytes()
+        except OSError:
+            data = b""
+    if not data:
+        data = sys.stdin.buffer.read()
+    if not data:
+        return 1
+
+    kind = content_kind(data)
+    if kind == "raster":
+        log(f"job={argv[1]} kind=raster passthrough")
+        sys.stdout.buffer.write(data)
+        return 0
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        try:
+            if kind in ("pdf", "ps", "jpeg", "png", "tiff"):
+                scale, off_x, off_y = 1.0, 0.0, 0.0
+                original_is_a4 = False
+                if kind in ("pdf", "ps"):
+                    boxes, sizes = page_boxes(data, tmp_dir)
+                    original_is_a4 = bool(sizes) and all(
+                        abs(w - A4[0]) <= 2.0 and abs(h - A4[1]) <= 2.0 for w, h in sizes
+                    )
+                    if original_is_a4 and requested_a4(options):
+                        scale, off_x, off_y = plan(boxes)
+                if scale >= 0.995 and kind == "pdf" and original_is_a4:
+                    raster = rasterize(data, argv, tmp_dir)
+                else:
+                    if kind in ("jpeg", "png", "tiff"):
+                        pdf_bytes = image_to_pdf(data, tmp_dir)
+                    else:
+                        pdf_bytes = pagedata_to_pdf(data, tmp_dir, "in" + (".ps" if kind == "ps" else ".pdf"))
+                    if scale >= 0.995:
+                        boxes, _ = page_boxes(pdf_bytes, tmp_dir)
+                        if requested_a4(options):
+                            scale, off_x, off_y = plan(boxes)
+                    if scale < 0.995:
+                        pdf_bytes = apply_fit(pdf_bytes, tmp_dir, scale, off_x, off_y)
+                    raster = rasterize(pdf_bytes, argv, tmp_dir)
+                log(f"job={argv[1]} kind={kind} scale={scale:.3f} a4={original_is_a4}")
+            else:
+                raster = rasterize_input(data, kind, argv, tmp_dir)
+                log(f"job={argv[1]} kind={kind} passthrough")
+        except Exception as exc:
+            log(f"job={argv[1]} kind={kind} fallback reason={exc}")
+            raster = None
+            try:
+                raster = plain_raster(data, kind, argv, tmp_dir)
+                log(f"job={argv[1]} kind={kind} fallback=plain")
+            except Exception as inner:
+                log(f"job={argv[1]} kind={kind} fallback plain failed reason={inner}")
+            if raster is None:
+                try:
+                    raster = rasterize_input(data, kind, argv, tmp_dir)
+                    log(f"job={argv[1]} kind={kind} fallback=universal")
+                except Exception as inner:
+                    log(f"job={argv[1]} kind={kind} fatal reason={inner}")
+                    sys.stderr.write(f"g1010-fit: {inner}\n")
+                    return 1
+
+    sys.stdout.buffer.write(raster)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
