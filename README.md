@@ -1,75 +1,110 @@
-# G1010 — cadrer les pages A4 sans coin mordu
+# Canon G1010 on Linux: stop the bottom of A4 pages from being chewed off
 
-Sur cette Canon PIXMA G1010, le bas de page est inutilisable jusqu'à **~15,5–16 mm** (mesuré à la feuille de calibration), alors que la spec Canon annonce 5 mm et que le PPD Gutenprint déclare la page entièrement imprimable — d'où des bas de page mangés.
+If you print on a Canon PIXMA G1010 under Linux, you have probably noticed that the bottom of a full page comes out missing. Not a margin you can see, just gone. This repo is the fix I ended up with after measuring what the printer actually does.
 
-Le correctif est un **filtre CUPS** : tout job A4 (PDF, PostScript, JPEG, PNG, TIFF) est réduit dans une boîte sûre asymétrique — haut 10 mm, droite 8 mm, bas 20 mm, gauche 8 mm — avant rasterisation. Le PPD de la file n'est pas modifié ; le filtre est branché dans la base MIME, comme le filtre `universal` de cups-filters.
+Everything here was tested on one machine: openSUSE, CUPS, Gutenprint 5.3.5, plain A4 paper in the rear tray, USB.
 
-## Installer
+## What's actually happening
 
-```bash
-sudo ./install.sh     # filtre + 5 règles MIME, puis redémarrage de cups
-sudo ./uninstall.sh   # retour à la configuration d'origine
+The Gutenprint PPD for this printer claims the whole sheet is printable:
+
+```
+*ImageableArea A4/A4:  "0.000 0.000 595.000 842.000"
+*HWMargins:            0.000 0.000 0.000 0.000
 ```
 
-Vérification après installation :
+So CUPS thinks there is no dead zone, and `StpiShrinkOutput=Shrink` has nothing to shrink. The hardware disagrees. Canon's spec sheet says 5 mm bottom margin for bordered A4. On my printer the real number is worse.
 
-```bash
-sudo journalctl -t g1010-fit -n 5     # "kind=… scale=…" ou "fallback"
-lp -d G1010 photo.jpg                 # doit sortir cadrée, bas intact
-```
+I found it by printing a calibration sheet (`tools/margin_calibration.py`), with labelled lines at 5, 10, 15, 20, 25 and 30 mm from each edge. On the bottom edge the 15 mm line was absent, its label at 16 mm was there, and the 20 mm line was intact. Top and sides were fine down to 5 mm. So the bottom dead zone is around 15.5 mm, and anything within about an inch of the bottom edge is a gamble.
 
-## Garanties du filtre
+That is why a symmetric 8.5 mm margin is not enough, and why the page still came out clipped when I thought I had left room.
 
-| Cas | Comportement |
+## The fix
+
+A CUPS filter (`filter/g1010-fit`) that puts the content inside a safe box before rasterizing:
+
+| Edge | Margin |
 |---|---|
-| contenu qui dépasse la boîte | réduit (échelle < 1) et centré sur la boîte |
-| contenu déjà dans la boîte | traverse **inchangé**, raster identique octet pour octet |
-| page déjà rendue en raster par un autre filtre | recopiée telle quelle (pas de double conversion) |
-| erreur interne (gs, Pillow, mesure) | repli : même page, sans cadrage — jamais de job perdu |
-| format non géré (texte brut) | laissé au filtre standard, sortie normale |
-| format autre qu'A4 | pas de cadrage |
+| top | 10 mm |
+| right | 8 mm |
+| bottom | 20 mm |
+| left | 8 mm |
 
-Mesures relevées : PDF 2 pages → 402 Ko de données en 9 s (chaîne d'origine : 346 Ko) ; JPG A4 → 2,9 Mo en 6 s ; impression réelle confirmée avec `scale=0.913` et pages correctement cadrées.
+It handles PDF, PostScript, JPEG, PNG and TIFF, so it fires whether you print from LibreOffice, Firefox, GIMP or an image viewer. The page is scaled only when it needs to be, and the content is centred inside the box rather than the page.
 
-## Refaire la mesure (autre imprimante, autre papier)
+```bash
+sudo ./install.sh      # filter + five MIME rules, then restarts CUPS
+sudo ./uninstall.sh    # back to stock
+```
+
+After installing, print something and check the log:
+
+```bash
+sudo journalctl -t g1010-fit -n 5
+# kind=pdf scale=0.934 a4=True   -> fitted
+# kind=pdf scale=1.000 a4=True   -> already fine, left untouched
+# kind=raster passthrough        -> already rasterized upstream, copied through
+```
+
+## Two things that do not work
+
+Worth knowing if you try this yourself, because both cost me hours.
+
+**Editing `*ImageableArea` in the PPD.** A smaller imageable area does not scale the page, it crops it. I set the bottom to 15.5 mm and the raster came back 98,973,750 bytes instead of 104,420,928, exactly the strip that disappeared. Content gone. There is no `print-scaling` or `fit-to-page` support in `gstoraster`, `pdftoraster`, `universal` or `rastertogutenprint` on this system, so CUPS cannot fit a PDF into a smaller printable box by itself.
+
+**Declaring the filter in the PPD.** With `*cupsFilter2: application/pdf application/vnd.cups-raster` in the queue PPD, cupsd treats your filter as the last one and drops `rastertogutenprint` from the chain. The printer receives raw CUPS raster: 208 MB for a two-page document, against 346 KB for the stock chain. Pages come out blank, or the job dies.
+
+The arrangement that works is the one cups-filters uses for its own `universal` filter: five rules in `/usr/share/cups/mime/cupsfilters-universal.convs` mapping those source types to `application/vnd.cups-raster` via `g1010-fit`, with the stock `universal-input` shortcuts for the same types commented out. The chain becomes `input -> g1010-fit -> CUPS raster -> rastertogutenprint -> printer`, and two pages cost 402 KB in 9 seconds instead of 208 MB.
+
+That file belongs to the cups-filters package. A package update puts it back, and `install.sh` is what you run again afterwards.
+
+## Details that bit me
+
+A text file printed through the queue arrives at the filter already rasterized, because `universal` ran first. The filter sees a `RaS` blob of about 104 MB. Copy it through; converting it again fails the job.
+
+A file already inside the safe box must come out byte for byte identical, otherwise every reprint shrinks the page a little more. The filter measures the content bounding box first and rasterizes the original bytes when nothing needs to move. Checked by comparing the md5 of the raster with and without the filter.
+
+If anything in the fitting path throws (Ghostscript, Pillow, the measurement), the filter falls back to printing the same page without fitting. A printer that prints an uncentred page beats a printer that refuses to print.
+
+Logs go through `logger`, because the CUPS service runs with `PrivateTmp=true` and anything a filter writes to `/tmp` is invisible from your session.
+
+## A different failure with the same symptom: Wine holds the printer
+
+While chasing the clipping I hit jobs that sat at `Sending data to printer` with no error and no paper coming out. Nothing to do with the filter. A Wine game (MTG Arena in my case) had claimed the printer's USB device through `wineusb`, and CUPS was blocked writing to it.
+
+```bash
+sudo fuser -v /dev/bus/usb/001/003     # find the node with lsusb first
+# ... youruser  12345 F.... winedevice.exe
+```
+
+Setting the `wineusb` service to `Start=4` in the prefix, which sounds like the obvious fix, was not enough: Wine still opened the device while a Windows program was running. What does work is a udev rule plus removing your desktop user from the `lp` group:
+
+```bash
+sudo cp udev/70-g1010-cups-only.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usb
+sudo gpasswd -d "$USER" lp     # takes effect after you log in again
+```
+
+The printer node ends up `root:lp 0660`. CUPS keeps printing because it runs as `lp`, and Wine, running as your user, cannot open it. Gamepads are unaffected, they go through `winebus`, not `wineusb`.
+
+If you would rather keep access from Wine, skip the group removal and quit the game before printing. Killing the leftover `winedevice.exe` processes after it exits also frees the device.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `filter/g1010-fit` | the CUPS filter: fitting, passthrough, fail-open, syslog logging |
+| `install.sh` / `uninstall.sh` | installs or removes the filter and the MIME rules |
+| `udev/70-g1010-cups-only.rules` | keeps the printer USB node out of your user's reach |
+| `tools/margin_calibration.py` | builds the calibration sheet so you can measure your own printer |
+| `tools/a4_fit.py` | same fitting offline, for documents you want to pre-shape; reports measured margins |
+| `docs/mesures.md` | raw notes from the debugging, in French |
+
+## If your printer is different
+
+Print the calibration sheet first. If your bottom dead zone is 5 mm, you do not need any of this. If it is 16 mm, change `SAFE_BOTTOM_MM` near the top of the filter to something comfortably above it and reinstall.
 
 ```bash
 python3 tools/margin_calibration.py --out calibration.pdf
 lp -d G1010 calibration.pdf
 ```
-
-La feuille porte des lignes étiquetées à 5, 10, 15, 20, 25 et 30 mm des quatre bords. La première ligne coupée donne la marge réelle (sur cette machine : entre 15 et 16 mm).
-
-## Outil complémentaire
-
-`tools/a4_fit.py` fait le même cadrage hors impression, avec les marges mesurées dans son rapport — utile pour préparer un PDF à envoyer ailleurs :
-
-```bash
-python3 tools/a4_fit.py --out a4_safe photo.jpg rapport.pdf
-```
-
-## Piège connu : Wine capture l'imprimante
-
-Un jeu lancé sous Wine réquisitionne le périphérique USB de l'imprimante (`wineusb`), et CUPS bloque alors sans écrire un octet. Remède appliqué sur cette machine, pour chaque préfixe :
-
-```bash
-WINEPREFIX=<préfixe> wine reg add 'HKLM\System\CurrentControlSet\Services\wineusb' /v Start /t REG_DWORD /d 4 /f
-```
-
-Mesuré : `Start=4` ne suffit pas, Wine ouvre quand même le périphérique pendant qu'un programme Windows tourne. Deux verrous complémentaires, appliqués et vérifiés sur cette machine :
-
-1. `/etc/udev/rules.d/70-g1010-cups-only.rules` — le nœud USB de l'imprimante appartient à `root:lp` en `0660`, donc seul le groupe de CUPS peut l'ouvrir.
-2. l'utilisateur du bureau est retiré du groupe `lp` (`sudo gpasswd -d julien lp`) : Wine, lancé avec cet utilisateur, n'a plus le droit d'ouvrir l'imprimante ; CUPS continue d'imprimer normalement (vérifié sur file factice, 50 Ko reçus).
-
-Le retrait du groupe ne prend effet qu'à la prochaine ouverture de session. Retour arrière : `sudo gpasswd -a julien lp`. Les manettes passent par `winebus`, pas par `wineusb` : aucun jeu ne perd son support.
-
-## Contenu
-
-| Fichier | Rôle |
-|---|---|
-| `filter/g1010-fit` | filtre CUPS : cadrage, repli, journalisation syslog |
-| `install.sh` / `uninstall.sh` | pose et retrait du filtre et des règles MIME |
-| `tools/a4_fit.py` | même cadrage en pré-traitement, avec mesure des marges |
-| `tools/margin_calibration.py` | feuille de calibration des bords |
-| `docs/mesures.md` | relevés, impasses, pièges |
-| `docs/plan-filtre-file.md` | plan suivi : phases et critères de vérification |
