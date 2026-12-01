@@ -1,0 +1,5 @@
+*cupsFilter2: "application/pdf application/vnd.cups-raster 0 /usr/lib/cups/filter/g1010-fit"
+*cupsFilter2: "application/postscript application/pdf 0 /usr/lib/cups/filter/g1010-prepdf"
+*cupsFilter2: "image/jpeg application/pdf 0 /usr/lib/cups/filter/g1010-prepdf"
+*cupsFilter2: "image/png application/pdf 0 /usr/lib/cups/filter/g1010-prepdf"
+*cupsFilter2: "image/tiff application/pdf 0 /usr/lib/cups/filter/g1010-prepdf"

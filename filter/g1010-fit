@@ -1,0 +1,176 @@
+#!/usr/bin/python3
+"""CUPS filter: shrink A4 jobs into the G1010's real printable box."""
+
+import os
+import subprocess
+import sys
+import time
+import tempfile
+from pathlib import Path
+
+MM = 72.0 / 25.4
+SAFE_TOP = 10.0 * MM
+SAFE_BOTTOM = 20.0 * MM
+SAFE_SIDE = 8.0 * MM
+A4 = (595.276, 841.89)
+UNIVERSAL = "/usr/lib/cups/filter/pdftoraster"
+
+
+def default_resolution():
+    return "300dpi"
+
+
+def child_options(options):
+    if "resolution=" in options.lower():
+        return options
+    res = default_resolution()
+    return f"{options} Resolution={res}".strip() if res else options
+
+
+def requested_media(options):
+    for token in options.split():
+        if token.lower().startswith(("mediasize", "media=", "pagesize=", "media-type")):
+            value = token.split("=", 1)[-1].strip('"').lower()
+            if "a4" not in value and value not in ("", "iso_a4_210x297mm"):
+                return value
+    return "a4"
+
+
+def page_boxes(pdf):
+    from PIL import Image
+
+    boxes = []
+    with tempfile.TemporaryDirectory() as tmp:
+        prefix = str(Path(tmp) / "p")
+        subprocess.run(
+            ["pdftoppm", "-r", "72", "-gray", "-png", str(pdf), prefix],
+            check=True, capture_output=True,
+        )
+        for png in sorted(Path(tmp).glob("p-*.png")):
+            im = Image.open(png).convert("L")
+            w, h = im.size
+            bbox = im.point(lambda v: 255 if v < 240 else 0).getbbox()
+            if not bbox:
+                continue
+            left, top, right, bottom = bbox
+            boxes.append((float(left), float(h - bottom), float(right), float(h - top)))
+    return boxes
+
+
+def union_box(boxes):
+    if not boxes:
+        return None
+    return (
+        min(b[0] for b in boxes),
+        min(b[1] for b in boxes),
+        max(b[2] for b in boxes),
+        max(b[3] for b in boxes),
+    )
+
+
+def plan(box):
+    w, h = A4
+    left, bottom = SAFE_SIDE, SAFE_BOTTOM
+    right, top = w - SAFE_SIDE, h - SAFE_TOP
+    box_w, box_h = right - left, top - bottom
+    if box is None:
+        return 1.0, 0.0, 0.0, 0.0, 0.0
+    x0, y0, x1, y1 = box
+    cw, ch = x1 - x0, y1 - y0
+    if cw <= 1.0 or ch <= 1.0:
+        return 1.0, 0.0, 0.0, 0.0, 0.0
+    inside = x0 >= left - 0.5 and x1 <= right + 0.5 and y0 >= bottom - 0.5 and y1 <= top + 0.5
+    scale = 1.0 if inside else min(1.0, box_w / cw, box_h / ch)
+    off_x = left + (box_w - scale * cw) / 2.0 - scale * x0
+    off_y = bottom + (box_h - scale * ch) / 2.0 - scale * y0
+    return scale, off_x, off_y, box_w, box_h
+
+
+def fit(pdf, out_pdf, scale, off_x, off_y):
+    w, h = A4
+    inner_w, inner_h = w * scale, h * scale
+    with tempfile.TemporaryDirectory() as tmp:
+        inner = Path(tmp) / "inner.pdf"
+        subprocess.run(
+            ["gs", "-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", "-dSAFER",
+             "-dCompatibilityLevel=1.5", "-dFIXEDMEDIA",
+             f"-dDEVICEWIDTHPOINTS={inner_w:.2f}", f"-dDEVICEHEIGHTPOINTS={inner_h:.2f}",
+             "-dPDFFitPage", "-dAutoRotatePages=/None",
+             f"-sOutputFile={inner}", str(pdf)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["gs", "-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", "-dSAFER",
+             "-dCompatibilityLevel=1.5", "-dFIXEDMEDIA", "-dPDFSETTINGS=/prepress",
+             f"-dDEVICEWIDTHPOINTS={w:.2f}", f"-dDEVICEHEIGHTPOINTS={h:.2f}",
+             f"-sOutputFile={out_pdf}",
+             "-c", f"<</PageOffset [{off_x:.2f} {off_y:.2f}]>> setpagedevice",
+             "-f", str(inner)],
+            check=True, capture_output=True,
+        )
+
+
+def main(argv):
+    options = argv[5] if len(argv) > 5 else ""
+    source = argv[6] if len(argv) > 6 and argv[6] else None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        incoming = tmpdir / "in.pdf"
+        data = b""
+        if source:
+            try:
+                data = Path(source).read_bytes()
+            except OSError:
+                data = b""
+        if not data:
+            data = sys.stdin.buffer.read()
+        incoming.write_bytes(data)
+
+        if incoming.stat().st_size == 0:
+            return 1
+
+        normalized = tmpdir / "normalized.pdf"
+        subprocess.run(
+            ["gs", "-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", "-dSAFER",
+             "-dCompatibilityLevel=1.5", "-dAutoRotatePages=/None", "-dFIXEDMEDIA",
+             f"-dDEVICEWIDTHPOINTS={A4[0]:.2f}", f"-dDEVICEHEIGHTPOINTS={A4[1]:.2f}",
+             "-dPDFFitPage", f"-sOutputFile={normalized}", str(incoming)],
+            check=True, capture_output=True,
+        )
+        incoming = normalized
+
+        media = requested_media(options)
+        result = incoming
+        if media == "a4":
+            try:
+                scale, off_x, off_y, _, _ = plan(union_box(page_boxes(incoming)))
+            except Exception:
+                scale = 1.0
+            if scale < 0.995:
+                fitted = tmpdir / "fitted.pdf"
+                fit(incoming, fitted, scale, off_x, off_y)
+                result = fitted
+                debug_dir = os.environ.get("G1010FIT_DEBUG_DIR")
+                if debug_dir:
+                    Path(debug_dir, "fitted.pdf").write_bytes(fitted.read_bytes())
+                    Path(debug_dir, "scale.txt").write_text(f"{scale:.4f}\n")
+
+        try:
+            with open("/tmp/g1010-fit.log", "a") as fh:
+                fh.write(f"{time.strftime('%F %T')} job={argv[1]} type={os.environ.get('CONTENT_TYPE','?')} "
+                         f"media={media} scale={scale:.3f} bytes={result.stat().st_size}\n")
+        except OSError:
+            pass
+
+        universal = UNIVERSAL if Path(UNIVERSAL).exists() else "/usr/lib/cups/filter/universal"
+        child_env = dict(os.environ)
+        child_env["CONTENT_TYPE"] = "application/pdf"
+        child_env.setdefault("FINAL_CONTENT_TYPE", "application/vnd.cups-raster")
+        with result.open("rb") as fh:
+            proc = subprocess.run([universal, *argv[1:5], child_options(options)], stdin=fh, env=child_env)
+        return proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
