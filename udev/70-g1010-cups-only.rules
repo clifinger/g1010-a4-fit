@@ -1,0 +1,1 @@
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04a9", ATTRS{idProduct}=="183c", OWNER="root", GROUP="lp", MODE="0660"

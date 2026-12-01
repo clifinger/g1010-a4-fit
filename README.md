@@ -56,7 +56,12 @@ Un jeu lancé sous Wine réquisitionne le périphérique USB de l'imprimante (`w
 WINEPREFIX=<préfixe> wine reg add 'HKLM\System\CurrentControlSet\Services\wineusb' /v Start /t REG_DWORD /d 4 /f
 ```
 
-`Start=4` désactive le pilote USB de Wine ; les manettes passent par `winebus`, pas par `wineusb`, donc les jeux ne perdent rien. Remettre `3` pour revenir en arrière.
+Mesuré : `Start=4` ne suffit pas, Wine ouvre quand même le périphérique pendant qu'un programme Windows tourne. Deux verrous complémentaires, appliqués et vérifiés sur cette machine :
+
+1. `/etc/udev/rules.d/70-g1010-cups-only.rules` — le nœud USB de l'imprimante appartient à `root:lp` en `0660`, donc seul le groupe de CUPS peut l'ouvrir.
+2. l'utilisateur du bureau est retiré du groupe `lp` (`sudo gpasswd -d julien lp`) : Wine, lancé avec cet utilisateur, n'a plus le droit d'ouvrir l'imprimante ; CUPS continue d'imprimer normalement (vérifié sur file factice, 50 Ko reçus).
+
+Le retrait du groupe ne prend effet qu'à la prochaine ouverture de session. Retour arrière : `sudo gpasswd -a julien lp`. Les manettes passent par `winebus`, pas par `wineusb` : aucun jeu ne perd son support.
 
 ## Contenu
 
