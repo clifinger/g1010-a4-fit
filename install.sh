@@ -14,8 +14,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 install -m 755 -o root -g root "$here/filter/g1010-fit" "$FILTERS/g1010-fit"
 install -m 755 -o root -g root "$here/filter/g1010-prepdf" "$FILTERS/g1010-prepdf"
 
-if [ ! -f "$PPD.pre-g1010" ]; then
-    cp -a "$PPD" "$PPD.pre-g1010"
+if [ ! -f "$PPD.pre-g1010" ] || grep -q '^\*cupsFilter2:' "$PPD.pre-g1010"; then
+    python3 - "$PPD" "$PPD.pre-g1010" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+lines = [l for l in open(src) if not l.startswith("*cupsFilter2:")]
+open(dst, "w").writelines(lines)
+PY
+    chown root:lp "$PPD.pre-g1010"
+    chmod 640 "$PPD.pre-g1010"
 fi
 
 python3 - "$PPD" "$here/ppd/cupsfilter2-lines.txt" <<'PY'
