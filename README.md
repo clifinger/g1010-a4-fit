@@ -32,6 +32,8 @@ A CUPS filter (`filter/g1010-fit`) that puts the content inside a safe box befor
 
 It handles PDF, PostScript, JPEG, PNG and TIFF, so it fires whether you print from LibreOffice, Firefox, GIMP or an image viewer. The page is scaled only when it needs to be, and the content is centred inside the box rather than the page.
 
+Images get special treatment: the JPEG is written into the PDF as-is (`/DCTDecode`), and the position and size go in the content stream, so nothing is re-encoded or resampled on the way in. My first version resized the bitmap onto a 300 dpi canvas and let Ghostscript shrink it afterwards. That resampled twice and recompressed the JPEG, and it showed: at 600 dpi the content area measured a Laplacian variance of 20 against 325 for the direct path, about 16 times duller. PNG and TIFF go in lossless (Flate) with the same placement.
+
 ```bash
 sudo ./install.sh      # filter + five MIME rules, then restarts CUPS
 sudo ./uninstall.sh    # back to stock

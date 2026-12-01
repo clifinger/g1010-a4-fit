@@ -39,6 +39,21 @@ First attempt converted images and PostScript to PDF with a helper filter (`g101
 - `cupsctl` restarts cupsd: an `lp` issued immediately after fails with "printer does not exist". Wait a second.
 - `pdftoraster` renders at the PPD default (`601x600dpi`) and ignores `Resolution=` in the options string. A 600 dpi A4 raster is 104 MB uncompressed.
 
+## Image sharpness
+
+First implementation resized the bitmap onto a 300 dpi A4 canvas with Pillow (a 2.8× upscale from an 816 px wide photo), saved it as JPEG at quality 95, then let Ghostscript shrink the page by 0.913 for the safe box. Two resamplings and one lossy re-encode.
+
+The shipped version writes the original JPEG bytes into the PDF as a `/DCTDecode` image and places it with the content stream matrix (`q w 0 0 h x y cm /Im0 Do Q`), so the rasterizer does a single sampling pass from the original pixels.
+
+Measured at 600 dpi on the content area, variance of a 3×3 Laplacian:
+
+| Path | Variance | PDF size |
+|---|---|---|
+| old, Pillow resize + gs shrink | 19.9 | 751,560 bytes |
+| direct embed | 325.3 | 112,548 bytes |
+
+PNG and TIFF use the same placement with a Flate stream, so nothing is lost there either.
+
 ## The chain that works
 
 Attempt 1, filter declared in the PPD (`*cupsFilter2: pdf -> application/vnd.cups-raster`): cupsd replaced `rastertogutenprint` instead of chaining to it. The printer received raw CUPS raster, 208,841,852 bytes for two pages, magic `3SaR`.

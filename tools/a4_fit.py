@@ -22,6 +22,8 @@ size/pages, margins measured on the rendered output, and skipped duplicates.
 from __future__ import annotations
 
 import argparse
+import io
+import zlib
 import hashlib
 import json
 import shutil
@@ -114,24 +116,66 @@ def fit_pdf(src: Path, dst: Path, paper: str, margins: tuple[float, float, float
         ])
 
 
-def fit_image(src: Path, dst: Path, paper: str, margins: tuple[float, float, float, float]) -> None:
-    from PIL import Image  # late import so PDF-only runs need no Pillow
+def _pdf_objects(objects):
+    out = io.BytesIO()
+    out.write(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(out.tell())
+        out.write(f"{number} 0 obj\n".encode())
+        out.write(body)
+        out.write(b"\nendobj\n")
+    xref = out.tell()
+    out.write(f"xref\n0 {len(objects) + 1}\n".encode())
+    out.write(b"0000000000 65535 f \n")
+    for offset in offsets:
+        out.write(f"{offset:010d} 00000 n \n".encode())
+    out.write(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return out.getvalue()
 
-    px_w, px_h = PAPERS[paper][1]
-    t, r, b, l = (mm_to_px(m) for m in margins)
-    box_w, box_h = px_w - l - r, px_h - t - b
+
+def fit_image(src: Path, dst: Path, paper: str, margins: tuple[float, float, float, float]) -> None:
+    from PIL import Image
+
+    page_w, page_h = PAPERS[paper][0]
+    top, right, bottom, left = (value * 72.0 / 25.4 for value in margins)
+    box_w, box_h = page_w - left - right, page_h - top - bottom
     if box_w <= 0 or box_h <= 0:
         raise RuntimeError("margins larger than the page")
 
-    im = Image.open(src).convert("RGB")
-    ratio = min(box_w / im.width, box_h / im.height)  # resize, never thumbnail()
-    new = im.resize(
-        (max(1, round(im.width * ratio)), max(1, round(im.height * ratio))),
-        Image.LANCZOS,
+    raw = src.read_bytes()
+    suffix = src.suffix.lower()
+    if suffix in (".jpg", ".jpeg"):
+        probe = Image.open(io.BytesIO(raw))
+        width, height = probe.size
+        space = "/DeviceCMYK" if probe.mode == "CMYK" else "/DeviceRGB"
+        stream, filt = raw, b"/Filter /DCTDecode"
+    else:
+        image = Image.open(io.BytesIO(raw)).convert("RGB")
+        width, height = image.size
+        space = "/DeviceRGB"
+        stream, filt = zlib.compress(image.tobytes()), b"/Filter /FlateDecode"
+
+    ratio = min(box_w / width, box_h / height)
+    draw_w, draw_h = width * ratio, height * ratio
+    x = left + (box_w - draw_w) / 2.0
+    y = bottom + (box_h - draw_h) / 2.0
+    content = f"q {draw_w:.4f} 0 0 {draw_h:.4f} {x:.4f} {y:.4f} cm /Im0 Do Q\n".encode()
+    image_body = (
+        f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
+        f"/ColorSpace {space} /BitsPerComponent 8 ".encode()
+        + filt + f" /Length {len(stream)} >>\nstream\n".encode()
+        + stream + b"\nendstream"
     )
-    canvas = Image.new("RGB", (px_w, px_h), "white")
-    canvas.paste(new, (l + (box_w - new.width) // 2, t + (box_h - new.height) // 2))
-    canvas.save(dst, "PDF", resolution=float(DPI), quality=95)
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.3f} {page_h:.3f}] "
+         f"/Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>").encode(),
+        f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"endstream",
+        image_body,
+    ]
+    dst.write_bytes(_pdf_objects(objects))
 
 
 def measure_margins(pdf: Path, dpi: int = 100) -> dict | None:
