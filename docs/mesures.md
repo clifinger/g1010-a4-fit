@@ -56,7 +56,7 @@ Piège découvert : pour un job texte, le filtre recevait un **raster déjà pro
 
 Symptôme : job bloqué en `Sending data to printer`, backend ouvert sur `/dev/bus/usb/001/013` avec `wchar` qui n'avance plus, aucune erreur CUPS.
 
-Cause : `sudo fuser -v /dev/bus/usb/001/013` désigne `winedevice.exe`. Une session Wine (MTG Arena via Heroic, ou ses restes) tient le périphérique ; CUPS ne peut plus écrire.
+Cause : `sudo fuser -v /dev/bus/usb/001/013` désigne `winedevice.exe`. Une session Wine (un jeu lancé via un lanceur, ou ses restes) tient le périphérique ; CUPS ne peut plus écrire.
 
 Remède appliqué aux huit préfixes de la machine :
 
