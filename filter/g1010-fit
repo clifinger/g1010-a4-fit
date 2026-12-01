@@ -13,7 +13,9 @@ from pathlib import Path
 A4 = (595.276, 841.89)
 SAFE_TOP_MM, SAFE_SIDE_MM, SAFE_BOTTOM_MM = 10.0, 8.0, 20.0
 TIMEOUT = 120
-PDFTORASTER = "/usr/lib/cups/filter/pdftoraster"
+IMAGE_DPI = 300
+PAGE_DPI = 600
+PDFTORASTER = "/usr/lib/cups/filter/universal"
 UNIVERSAL = "/usr/lib/cups/filter/universal"
 
 
@@ -228,23 +230,26 @@ def low_res_ppd(tmp_dir):
     return target
 
 
-def rasterize(pdf_bytes, argv, tmp_dir):
+def rasterize(pdf_bytes, argv, tmp_dir, dpi):
     source = Path(tmp_dir, "raster_in.pdf")
     source.write_bytes(pdf_bytes)
-    env = dict(os.environ)
-    env["CONTENT_TYPE"] = "application/pdf"
-    env["FINAL_CONTENT_TYPE"] = "application/vnd.cups-raster"
-    child_ppd = low_res_ppd(tmp_dir)
-    if child_ppd is not None:
-        env["PPD"] = str(child_ppd)
-    with source.open("rb") as handle:
-        proc = subprocess.run(
-            [PDFTORASTER, *argv[1:6]], stdin=handle, stdout=subprocess.PIPE,
-            env=env, timeout=TIMEOUT * 3,
-        )
-    if proc.returncode != 0 or not proc.stdout.startswith((b"RaS", b"3SaR")):
-        raise RuntimeError(f"pdftoraster rc={proc.returncode} out={len(proc.stdout)}")
-    return proc.stdout
+    target = Path(tmp_dir, "raster_out.bin")
+    proc = subprocess.run(
+        ["gs", "-q", "-dSAFER", "-dNOPAUSE", "-dBATCH", "-dNOINTERPOLATE", "-dNOMEDIAATTRS",
+         "-sDEVICE=cups", f"-r{dpi}x{dpi}",
+         f"-dDEVICEWIDTHPOINTS={A4[0]:.0f}", f"-dDEVICEHEIGHTPOINTS={A4[1]:.0f}",
+         "-dcupsBitsPerColor=8", "-dcupsColorOrder=0", "-dcupsColorSpace=1",
+         "-scupsPageSizeName=A4", "-dcupsManualCopies",
+         "-sMediaClass=Rear", "-sMediaType=Plain",
+         f"-sOutputFile={target}", "-f", str(source)],
+        capture_output=True, timeout=TIMEOUT * 3,
+    )
+    if proc.returncode != 0 or not target.exists():
+        raise RuntimeError(f"gs raster rc={proc.returncode}")
+    data = target.read_bytes()
+    if not data.startswith((b"RaS", b"3SaR")):
+        raise RuntimeError("gs raster: bad magic")
+    return data
 
 
 def rasterize_input(data, kind, argv, tmp_dir):
@@ -268,9 +273,9 @@ def rasterize_input(data, kind, argv, tmp_dir):
 
 def plain_raster(data, kind, argv, tmp_dir):
     if kind in ("jpeg", "png", "tiff"):
-        return rasterize(image_to_pdf(data, kind, (0.0, 0.0, 0.0, 0.0)), argv, tmp_dir)
+        return rasterize(image_to_pdf(data, kind, (0.0, 0.0, 0.0, 0.0)), argv, tmp_dir, IMAGE_DPI)
     if kind in ("pdf", "ps"):
-        return rasterize(pagedata_to_pdf(data, tmp_dir, "plain" + (".ps" if kind == "ps" else ".pdf")), argv, tmp_dir)
+        return rasterize(pagedata_to_pdf(data, tmp_dir, "plain" + (".ps" if kind == "ps" else ".pdf")), argv, tmp_dir, PAGE_DPI)
     return rasterize_input(data, kind, argv, tmp_dir)
 
 
@@ -309,13 +314,13 @@ def main(argv):
                         scale, off_x, off_y = plan(boxes)
                 if kind in ("jpeg", "png", "tiff"):
                     pdf_bytes = image_to_pdf(data, kind, (SAFE_TOP_MM, SAFE_SIDE_MM, SAFE_BOTTOM_MM, SAFE_SIDE_MM))
-                    raster = rasterize(pdf_bytes, argv, tmp_dir)
-                    log(f"job={argv[1]} kind={kind} embed box")
+                    raster = rasterize(pdf_bytes, argv, tmp_dir, IMAGE_DPI)
+                    log(f"job={argv[1]} kind={kind} embed box dpi={IMAGE_DPI}")
                     return_code = 0
                     sys.stdout.buffer.write(raster)
                     return 0
                 if scale >= 0.995 and kind == "pdf" and original_is_a4:
-                    raster = rasterize(data, argv, tmp_dir)
+                    raster = rasterize(data, argv, tmp_dir, PAGE_DPI)
                 else:
                     if kind in ("jpeg", "png", "tiff"):
                         pdf_bytes = image_to_pdf(data, kind, (SAFE_TOP_MM, SAFE_SIDE_MM, SAFE_BOTTOM_MM, SAFE_SIDE_MM))
@@ -327,7 +332,7 @@ def main(argv):
                             scale, off_x, off_y = plan(boxes)
                     if scale < 0.995:
                         pdf_bytes = apply_fit(pdf_bytes, tmp_dir, scale, off_x, off_y)
-                    raster = rasterize(pdf_bytes, argv, tmp_dir)
+                    raster = rasterize(pdf_bytes, argv, tmp_dir, PAGE_DPI)
                 log(f"job={argv[1]} kind={kind} scale={scale:.3f} a4={original_is_a4}")
             else:
                 raster = rasterize_input(data, kind, argv, tmp_dir)
