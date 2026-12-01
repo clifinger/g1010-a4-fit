@@ -98,7 +98,8 @@ If you would rather keep access from Wine, skip the group removal and quit the g
 | `udev/70-g1010-cups-only.rules` | keeps the printer USB node out of your user's reach |
 | `tools/margin_calibration.py` | builds the calibration sheet so you can measure your own printer |
 | `tools/a4_fit.py` | same fitting offline, for documents you want to pre-shape; reports measured margins |
-| `docs/mesures.md` | raw notes from the debugging, in French |
+| `docs/debugging-notes.md` | every measurement and dead end, with numbers |
+| `docs/plan.md` | the plan and the guarantees that were checked before installing |
 
 ## If your printer is different
 

@@ -38,8 +38,8 @@ def ps_code() -> str:
             f"newpath 0 mm {297 - band} mm moveto 210 mm {297 - band} mm lineto stroke",
             f"newpath {band} mm 0 mm moveto {band} mm 297 mm lineto stroke",
             f"newpath {210 - band} mm 0 mm moveto {210 - band} mm 297 mm lineto stroke",
-            f"{band + 1} mm {band + 1} mm moveto ({v} bas) show",
-            f"{band + 1} mm {296 - band} mm moveto ({v} haut) show",
+            f"{band + 1} mm {band + 1} mm moveto ({v} bottom) show",
+            f"{band + 1} mm {296 - band} mm moveto ({v} top) show",
         ]
     # thicker emphasis every 10 mm on the bottom edge
     for band in (10, 20, 30):
@@ -72,8 +72,8 @@ def ps_code() -> str:
         ]
     lines += [
         "1 setlinewidth",
-        "105 mm 170 mm moveto (CALIBRATION A4 - noter les lignes visibles) dup stringwidth pop 2 div neg 0 rmoveto show",
-        "105 mm 163 mm moveto (bas / haut / gauche / droite : premiere ligne coupee ?) dup stringwidth pop 2 div neg 0 rmoveto show",
+        "105 mm 170 mm moveto (A4 CALIBRATION - note which lines you can see) dup stringwidth pop 2 div neg 0 rmoveto show",
+        "105 mm 163 mm moveto (bottom / top / left / right: first line cut?) dup stringwidth pop 2 div neg 0 rmoveto show",
         "showpage",
     ]
     return "\n".join(lines) + "\n"
